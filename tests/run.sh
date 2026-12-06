@@ -127,15 +127,15 @@ grep -q 'cannot allow /0' <<<"$out"
 echo "ok gateway allow-all source"
 
 echo "case: gateway without routes"
-out=$(assert_fail gwnoroute PPTP_SERVER=vpn.example.com PPTP_USER=pptp-user PPTP_PASS="$env_secret" PPTP_GATEWAY=true PPTP_GATEWAY_SOURCES=192.168.65.0/24)
+out=$(assert_fail gwnoroute PPTP_SERVER=vpn.example.com PPTP_USER=pptp-user PPTP_PASS="$env_secret" PPTP_GATEWAY=true PPTP_GATEWAY_SOURCES=203.0.113.0/24)
 grep -q 'requires PPTP_ROUTES' <<<"$out"
 echo "ok gateway without routes"
 
 echo "case: gateway ok"
-out=$(assert_ok gwok PPTP_SERVER=vpn.example.com PPTP_USER=pptp-user PPTP_PASS="$env_secret" PPTP_ROUTES='192.0.2.0/24' PPTP_GATEWAY=true PPTP_GATEWAY_SOURCES='192.168.65.0/24,10.9.0.0/16')
+out=$(assert_ok gwok PPTP_SERVER=vpn.example.com PPTP_USER=pptp-user PPTP_PASS="$env_secret" PPTP_ROUTES='192.0.2.0/24' PPTP_GATEWAY=true PPTP_GATEWAY_SOURCES='203.0.113.0/24,10.9.0.0/16')
 grep -q 'gateway=true' <<<"$out"
 grep -q 'policy drop' <<<"$out"
-grep -q 'ip saddr 192.168.65.0/24 ip daddr 192.0.2.0/24 ct state' <<<"$out"
+grep -q 'ip saddr 203.0.113.0/24 ip daddr 192.0.2.0/24 ct state' <<<"$out"
 grep -q 'ip saddr 10.9.0.0/16 ip daddr 192.0.2.0/24 counter masquerade' <<<"$out"
 grep -q 'ip daddr 192.0.2.0/24 oifname != "ppp0" counter reject' <<<"$out"
 if grep -F -q "$env_secret" <<<"$out"; then
