@@ -51,12 +51,12 @@ assert_ok() {
 
 echo "case: missing server"
 out=$(assert_fail missing PPTP_USER=pptp-user PPTP_PASS=from-env-secret-xyz)
-printf '%s\n' "$out" | grep -q 'PPTP_SERVER is required'
+grep -q 'PPTP_SERVER is required' <<<"$out"
 echo "ok missing server"
 
 echo "case: invalid CIDR"
 out=$(assert_fail cidr PPTP_SERVER=vpn.example.com PPTP_USER=pptp-user PPTP_PASS=from-env-secret-xyz PPTP_ROUTES=not-a-cidr)
-printf '%s\n' "$out" | grep -q 'invalid CIDR'
+grep -q 'invalid CIDR' <<<"$out"
 echo "ok invalid CIDR"
 
 file_secret=from-file-secret-xyz
@@ -72,13 +72,13 @@ out=$(assert_ok passfile \
   PPTP_PASS="$env_secret" \
   PPTP_PASS_FILE="$pass_file" \
   PPTP_ROUTES='192.0.2.0/24,198.51.100.0/24')
-printf '%s\n' "$out" | grep -q 'password_source=file'
-printf '%s\n' "$out" | grep -q "password_length=${file_len}"
-if printf '%s\n' "$out" | grep -F -q "$file_secret"; then
+grep -q 'password_source=file' <<<"$out"
+grep -q "password_length=${file_len}" <<<"$out"
+if grep -F -q "$file_secret" <<<"$out"; then
   echo "FAIL password from file leaked" >&2
   exit 1
 fi
-if printf '%s\n' "$out" | grep -F -q "$env_secret"; then
+if grep -F -q "$env_secret" <<<"$out"; then
   echo "FAIL password from env leaked" >&2
   exit 1
 fi
@@ -90,12 +90,12 @@ out=$(assert_ok mppe \
   PPTP_USER=pptp-user \
   PPTP_PASS="$env_secret" \
   PPTP_MPPE=off)
-printf '%s\n' "$out" | grep -q 'nomppe'
-if printf '%s\n' "$out" | grep -q 'require-mppe-128'; then
+grep -q 'nomppe' <<<"$out"
+if grep -q 'require-mppe-128' <<<"$out"; then
   echo "FAIL nomppe config still requires mppe-128" >&2
   exit 1
 fi
-if printf '%s\n' "$out" | grep -F -q "$env_secret"; then
+if grep -F -q "$env_secret" <<<"$out"; then
   echo "FAIL env password leaked in mppe case" >&2
   exit 1
 fi
@@ -107,16 +107,58 @@ out=$(assert_ok routes \
   PPTP_USER=pptp-user \
   PPTP_PASS="$env_secret" \
   PPTP_ROUTES='192.0.2.0/24 198.51.100.0/24')
-printf '%s\n' "$out" | grep -q '192.0.2.0/24'
-printf '%s\n' "$out" | grep -q '198.51.100.0/24'
+grep -q '192.0.2.0/24' <<<"$out"
+grep -q '198.51.100.0/24' <<<"$out"
 echo "ok multiple routes"
+
+echo "case: gateway without sources"
+out=$(assert_fail gwnosrc PPTP_SERVER=vpn.example.com PPTP_USER=pptp-user PPTP_PASS="$env_secret" PPTP_ROUTES=192.0.2.0/24 PPTP_GATEWAY=true)
+grep -q 'PPTP_GATEWAY_SOURCES is required' <<<"$out"
+echo "ok gateway without sources"
+
+echo "case: gateway invalid source"
+out=$(assert_fail gwbad PPTP_SERVER=vpn.example.com PPTP_USER=pptp-user PPTP_PASS="$env_secret" PPTP_ROUTES=192.0.2.0/24 PPTP_GATEWAY=true PPTP_GATEWAY_SOURCES=lan)
+grep -q 'invalid CIDR in PPTP_GATEWAY_SOURCES' <<<"$out"
+echo "ok gateway invalid source"
+
+echo "case: gateway allow-all source"
+out=$(assert_fail gwall PPTP_SERVER=vpn.example.com PPTP_USER=pptp-user PPTP_PASS="$env_secret" PPTP_ROUTES=192.0.2.0/24 PPTP_GATEWAY=true PPTP_GATEWAY_SOURCES=0.0.0.0/0)
+grep -q 'cannot allow /0' <<<"$out"
+echo "ok gateway allow-all source"
+
+echo "case: gateway without routes"
+out=$(assert_fail gwnoroute PPTP_SERVER=vpn.example.com PPTP_USER=pptp-user PPTP_PASS="$env_secret" PPTP_GATEWAY=true PPTP_GATEWAY_SOURCES=192.168.65.0/24)
+grep -q 'requires PPTP_ROUTES' <<<"$out"
+echo "ok gateway without routes"
+
+echo "case: gateway ok"
+out=$(assert_ok gwok PPTP_SERVER=vpn.example.com PPTP_USER=pptp-user PPTP_PASS="$env_secret" PPTP_ROUTES='192.0.2.0/24' PPTP_GATEWAY=true PPTP_GATEWAY_SOURCES='192.168.65.0/24,10.9.0.0/16')
+grep -q 'gateway=true' <<<"$out"
+grep -q 'policy drop' <<<"$out"
+grep -q 'ip saddr 192.168.65.0/24 ip daddr 192.0.2.0/24 ct state' <<<"$out"
+grep -q 'ip saddr 10.9.0.0/16 ip daddr 192.0.2.0/24 counter masquerade' <<<"$out"
+grep -q 'ip daddr 192.0.2.0/24 oifname != "ppp0" counter reject' <<<"$out"
+if grep -F -q "$env_secret" <<<"$out"; then
+  echo "FAIL env password leaked in gateway case" >&2
+  exit 1
+fi
+echo "ok gateway ok"
+
+echo "case: gateway off by default"
+out=$(assert_ok gwoff PPTP_SERVER=vpn.example.com PPTP_USER=pptp-user PPTP_PASS="$env_secret" PPTP_ROUTES='192.0.2.0/24')
+grep -q 'gateway=false' <<<"$out"
+if grep -q 'table inet' <<<"$out"; then
+  echo "FAIL gateway rules emitted while gateway is off" >&2
+  exit 1
+fi
+echo "ok gateway off by default"
 
 echo "case: MT3K_PPTP_CHECK=1"
 out=$(env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
   PPTP_SERVER=vpn.example.com PPTP_USER=pptp-user PPTP_PASS="$env_secret" \
   MT3K_PPTP_CHECK=1 /bin/bash "$entry" 2>&1)
-printf '%s\n' "$out" | grep -q 'require-mppe-128'
-if printf '%s\n' "$out" | grep -F -q "$env_secret"; then
+grep -q 'require-mppe-128' <<<"$out"
+if grep -F -q "$env_secret" <<<"$out"; then
   echo "FAIL env password leaked in CHECK=1" >&2
   exit 1
 fi

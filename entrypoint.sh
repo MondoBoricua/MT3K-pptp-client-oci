@@ -11,9 +11,10 @@ set -f
 umask 077
 
 prefix='[mt3k-pptp]'
-# Estos dos solo los cambian las pruebas. En el contenedor quedan asi.
+# Estos solo los cambian las pruebas. En el contenedor quedan asi.
 run_dir="${MT3K_PPTP_RUN_DIR:-/run/mt3k-pptp}"
 chap_path="${MT3K_PPTP_CHAP_PATH:-/etc/ppp/chap-secrets}"
+proc_sys_net="${MT3K_PPTP_PROC_SYS_NET:-/proc/sys/net}"
 
 shutdown=0
 child=''
@@ -21,6 +22,13 @@ password=''
 password_source=''
 peer_text=''
 routes=''
+gateway='false'
+gateway_sources=''
+gateway_active=0
+gateway_lan_if='eth0'
+gateway_lan_subnet=''
+gateway_nft_text=''
+gateway_owner='owned:mt3k-pptp-gateway'
 
 # Mensaje normal. Nunca le pases la clave a esta funcion.
 log() {
@@ -185,6 +193,76 @@ logfd 2
 "
 }
 
+# Construye las reglas de nftables del modo puerta (fail-closed, solo tablas propias).
+build_gateway_nft() {
+  local src dst fwd_rules='' out_rules='' nat_rules=''
+  local if_lan="$gateway_lan_if"
+
+  if [ "$default_route" = true ]; then
+    for src in $gateway_sources; do
+      fwd_rules="${fwd_rules}        iifname \"${if_lan}\" oifname \"ppp0\" ip saddr ${src} ct state { new, established, related } counter accept
+        iifname \"ppp0\" oifname \"${if_lan}\" ip daddr ${src} ct state { established, related } counter accept
+"
+      nat_rules="${nat_rules}        oifname \"ppp0\" ip saddr ${src} counter masquerade
+"
+    done
+    out_rules="        oifname \"lo\" accept
+        oifname \"ppp0\" accept
+"
+    for dst in $routes; do
+      out_rules="${out_rules}        ip daddr ${dst} counter reject
+"
+    done
+    out_rules="${out_rules}        tcp dport 1723 accept
+        ip protocol gre accept
+        udp dport 53 accept
+        tcp dport 53 accept
+        udp sport 68 udp dport 67 accept
+"
+    if [ -n "$gateway_lan_subnet" ]; then
+      out_rules="${out_rules}        ip daddr ${gateway_lan_subnet} accept
+"
+    fi
+    out_rules="${out_rules}        counter reject
+"
+  else
+    for src in $gateway_sources; do
+      for dst in $routes; do
+        fwd_rules="${fwd_rules}        iifname \"${if_lan}\" oifname \"ppp0\" ip saddr ${src} ip daddr ${dst} ct state { new, established, related } counter accept
+"
+        nat_rules="${nat_rules}        oifname \"ppp0\" ip saddr ${src} ip daddr ${dst} counter masquerade
+"
+      done
+      fwd_rules="${fwd_rules}        iifname \"ppp0\" oifname \"${if_lan}\" ip daddr ${src} ct state { established, related } counter accept
+"
+    done
+    out_rules="        oifname \"lo\" accept
+"
+    for dst in $routes; do
+      out_rules="${out_rules}        ip daddr ${dst} oifname != \"ppp0\" counter reject
+"
+    done
+  fi
+
+  gateway_nft_text="table inet mt3k_pptp_gw {
+    comment \"${gateway_owner}\"
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+        ct state invalid counter drop
+${fwd_rules}    }
+    chain output_guard {
+        type filter hook output priority filter; policy accept;
+${out_rules}    }
+}
+table ip mt3k_pptp_gw_nat {
+    comment \"${gateway_owner}\"
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+${nat_rules}    }
+}
+"
+}
+
 # Lo que ven las pruebas: la config, con la clave tapada, y de donde salio.
 emit_check() {
   log "check: configuration (password masked)"
@@ -193,11 +271,16 @@ emit_check() {
   printf 'password_source=%s\n' "$password_source"
   printf 'password_length=%s\n' "${#password}"
   printf 'routes:%s\n' "$routes"
+  printf 'gateway=%s\n' "$gateway"
+  if [ "$gateway" = true ]; then
+    printf 'gateway_sources:%s\n' "$gateway_sources"
+    printf '%s' "$gateway_nft_text"
+  fi
 }
 
 # Lee y valida. check_mode=1 no toca la red ni /run.
 load_config() {
-  local raw_routes cidr mppe_raw n
+  local raw_routes raw_sources cidr mppe_raw n
 
   server=${PPTP_SERVER-}
   user=${PPTP_USER-}
@@ -253,6 +336,27 @@ load_config() {
   done
 
   default_route=$(parse_bool PPTP_DEFAULT_ROUTE "${PPTP_DEFAULT_ROUTE-}" false)
+  gateway=$(parse_bool PPTP_GATEWAY "${PPTP_GATEWAY-}" false)
+  raw_sources=$(printf '%s' "${PPTP_GATEWAY_SOURCES-}" | tr ',' ' ')
+  gateway_sources=''
+  for cidr in $raw_sources; do
+    if ! valid_cidr "$cidr"; then
+      die "invalid CIDR in PPTP_GATEWAY_SOURCES: ${cidr}"
+    fi
+    if [ "$((10#${cidr#*/}))" -eq 0 ]; then
+      die "PPTP_GATEWAY_SOURCES cannot allow /0: ${cidr}"
+    fi
+    gateway_sources="${gateway_sources} ${cidr}"
+  done
+  if [ "$gateway" = true ]; then
+    if [ -z "$gateway_sources" ]; then
+      die "PPTP_GATEWAY_SOURCES is required when PPTP_GATEWAY=true"
+    fi
+    if [ -z "$routes" ] && [ "$default_route" != true ]; then
+      die "PPTP_GATEWAY=true requires PPTP_ROUTES or PPTP_DEFAULT_ROUTE=true"
+    fi
+  fi
+
   dns=$(parse_bool PPTP_DNS "${PPTP_DNS-}" false)
   debug=$(parse_bool PPTP_DEBUG "${PPTP_DEBUG-}" false)
 
@@ -289,6 +393,9 @@ load_config() {
   need_int PPTP_NET_WAIT "$net_wait" 0 3600
 
   build_peer
+  if [ "$gateway" = true ]; then
+    build_gateway_nft
+  fi
 }
 
 # Duerme por pedazos de 1s para que SIGTERM no espere el backoff entero.
@@ -387,6 +494,159 @@ write_runtime_files() {
   ln -sfn "${run_dir}/chap-secrets" "$chap_path"
 }
 
+write_sysctl() {
+  local target="$1" val="$2"
+  if [ ! -w "$target" ]; then
+    return 1
+  fi
+  printf '%s\n' "$val" > "$target" 2>/dev/null || return 1
+  [ "$(cat "$target" 2>/dev/null || true)" = "$val" ]
+}
+
+nft_table_exists() {
+  nft list table "$1" "$2" >/dev/null 2>&1
+}
+
+nft_table_owned() {
+  nft list table "$1" "$2" 2>/dev/null | grep -Fq "comment \"${gateway_owner}\""
+}
+
+detect_lan_interface() {
+  local detected='' subnet=''
+  if command -v ip >/dev/null 2>&1; then
+    detected=$(ip -4 route show default 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i=="dev") {print $(i+1); exit}}' || true)
+  fi
+  case "$detected" in
+    ''|ppp*|*[!A-Za-z0-9._-]*) gateway_lan_if='eth0' ;;
+    *) gateway_lan_if="$detected" ;;
+  esac
+  if command -v ip >/dev/null 2>&1; then
+    subnet=$(ip -4 route show dev "$gateway_lan_if" proto kernel scope link 2>/dev/null | awk '{print $1; exit}' || true)
+  fi
+  if [ -n "$subnet" ] && valid_cidr "$subnet"; then
+    gateway_lan_subnet="$subnet"
+  else
+    gateway_lan_subnet=''
+  fi
+}
+
+# Cierra forwarding antes de quitar las reglas; borra solo tablas y rutas propias.
+cleanup_gateway() {
+  local spec family tname cidr
+  if [ "$gateway" != true ]; then
+    return 0
+  fi
+  if [ -w "${proc_sys_net}/ipv4/ip_forward" ]; then
+    printf '0\n' > "${proc_sys_net}/ipv4/ip_forward" 2>/dev/null || true
+  fi
+  if command -v ip >/dev/null 2>&1; then
+    for cidr in $routes; do
+      if [ "$((10#${cidr#*/}))" -ne 0 ]; then
+        ip -4 route del unreachable "$cidr" proto 186 metric 42700 2>/dev/null || true
+      fi
+    done
+  fi
+  if command -v nft >/dev/null 2>&1; then
+    for spec in 'inet mt3k_pptp_gw' 'ip mt3k_pptp_gw_nat'; do
+      family=${spec%% *}
+      tname=${spec#* }
+      if nft_table_exists "$family" "$tname" && nft_table_owned "$family" "$tname"; then
+        nft delete table "$family" "$tname" 2>/dev/null || true
+      fi
+    done
+  fi
+  rm -f "${run_dir}/gateway" "${run_dir}/gateway.nft"
+  gateway_active=0
+}
+
+# Modo puerta: valida y aplica nft de forma atomica, rutas unreachable, ip_forward=1 y send_redirects=0.
+setup_gateway() {
+  local batch spec family tname cidr sr_path
+  if ! command -v nft >/dev/null 2>&1; then
+    die "gateway: nft is not installed"
+  fi
+  if [ ! -w "${proc_sys_net}/ipv4/ip_forward" ]; then
+    die "gateway: ${proc_sys_net}/ipv4/ip_forward is not writable (cannot enable forwarding)"
+  fi
+  if [ ! -w "${proc_sys_net}/ipv4/conf/all/send_redirects" ] || [ ! -w "${proc_sys_net}/ipv4/conf/default/send_redirects" ]; then
+    die "gateway: ${proc_sys_net}/ipv4/conf/*/send_redirects is not writable"
+  fi
+
+  detect_lan_interface
+  build_gateway_nft
+
+  batch="${run_dir}/gateway.nft"
+  : > "$batch"
+  chmod 0600 "$batch"
+
+  for spec in 'inet mt3k_pptp_gw' 'ip mt3k_pptp_gw_nat'; do
+    family=${spec%% *}
+    tname=${spec#* }
+    if nft_table_exists "$family" "$tname"; then
+      if ! nft_table_owned "$family" "$tname"; then
+        die "gateway: nftables table ${family} ${tname} exists without ${gateway_owner}; refusing to overwrite"
+      fi
+      printf 'delete table %s %s\n' "$family" "$tname" >> "$batch"
+    fi
+  done
+  printf '%s' "$gateway_nft_text" >> "$batch"
+
+  if ! nft --check --file "$batch"; then
+    die "gateway: nftables ruleset validation failed"
+  fi
+  if ! nft --file "$batch"; then
+    die "gateway: failed to apply nftables ruleset"
+  fi
+
+  for cidr in $routes; do
+    if [ "$((10#${cidr#*/}))" -ne 0 ]; then
+      if ! ip -4 route replace unreachable "$cidr" proto 186 metric 42700; then
+        cleanup_gateway
+        die "gateway: failed to install unreachable fallback route for ${cidr}"
+      fi
+    fi
+  done
+
+  if ! write_sysctl "${proc_sys_net}/ipv4/ip_forward" 1; then
+    cleanup_gateway
+    die "gateway: failed to enable net.ipv4.ip_forward"
+  fi
+  # ip_forward=1 puede reiniciar send_redirects en el kernel; los apagamos despues.
+  if ! write_sysctl "${proc_sys_net}/ipv4/conf/all/send_redirects" 0; then
+    cleanup_gateway
+    die "gateway: failed to set net.ipv4.conf.all.send_redirects=0"
+  fi
+  if ! write_sysctl "${proc_sys_net}/ipv4/conf/default/send_redirects" 0; then
+    cleanup_gateway
+    die "gateway: failed to set net.ipv4.conf.default.send_redirects=0"
+  fi
+  sr_path="${proc_sys_net}/ipv4/conf/${gateway_lan_if}/send_redirects"
+  if [ -e "$sr_path" ]; then
+    if ! write_sysctl "$sr_path" 0; then
+      cleanup_gateway
+      die "gateway: failed to set net.ipv4.conf.${gateway_lan_if}.send_redirects=0"
+    fi
+  fi
+  if [ -e "${proc_sys_net}/ipv4/conf/ppp0/send_redirects" ]; then
+    if ! write_sysctl "${proc_sys_net}/ipv4/conf/ppp0/send_redirects" 0; then
+      cleanup_gateway
+      die "gateway: failed to set net.ipv4.conf.ppp0.send_redirects=0"
+    fi
+  fi
+
+  : > "${run_dir}/gateway"
+  chmod 0600 "${run_dir}/gateway"
+  gateway_active=1
+  log "gateway mode active (lan=${gateway_lan_if}, sources:${gateway_sources})"
+}
+
+stop_and_exit() {
+  if [ "$gateway_active" -eq 1 ]; then
+    cleanup_gateway
+  fi
+  exit 0
+}
+
 # Un intento = un grupo de procesos. Si pppd sale por auth o config, nos quedamos en pausa.
 supervise() {
   local delay="$retry_min" rc=0 started=0 ran=0 pppd_bin sig
@@ -410,13 +670,13 @@ supervise() {
     child=''
     if [ "$shutdown" -eq 1 ]; then
       log "stopped"
-      exit 0
+      stop_and_exit
     fi
     if [ "$rc" -gt 128 ]; then
       sig=$((rc - 128))
       if [ "$sig" -eq 15 ] || [ "$sig" -eq 2 ]; then
         log "pppd got signal ${sig}"
-        exit 0
+        stop_and_exit
       fi
     fi
     if fatal_pppd "$rc"; then
@@ -428,7 +688,7 @@ supervise() {
         fi
       done
       log "stopped"
-      exit 0
+      stop_and_exit
     fi
     ran=$((SECONDS - started))
     # Si el tunel aguanto, el siguiente fallo empieza otra vez desde el minimo.
@@ -439,7 +699,7 @@ supervise() {
     sleep_interruptible "$delay"
     if [ "$shutdown" -eq 1 ]; then
       log "stopped"
-      exit 0
+      stop_and_exit
     fi
     if [ "$delay" -lt "$retry_max" ]; then
       delay=$((delay * 2))
@@ -448,7 +708,7 @@ supervise() {
       fi
     fi
   done
-  exit 0
+  stop_and_exit
 }
 
 check_mode=0
@@ -466,4 +726,7 @@ fi
 trap on_term TERM INT
 wait_for_network
 write_runtime_files
+if [ "$gateway" = true ]; then
+  setup_gateway
+fi
 supervise

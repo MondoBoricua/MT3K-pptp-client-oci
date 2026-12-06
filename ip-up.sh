@@ -29,3 +29,10 @@ while IFS= read -r cidr; do
   ip route replace "$cidr" dev "$iface"
   echo "[mt3k-pptp] ip-up: ruta ${cidr} por ${iface}"
 done < "$routes_file"
+
+if [ -f /run/mt3k-pptp/gateway ]; then
+  sr="/proc/sys/net/ipv4/conf/${iface}/send_redirects"
+  if [ -w "$sr" ]; then
+    printf '0\n' > "$sr"
+  fi
+fi

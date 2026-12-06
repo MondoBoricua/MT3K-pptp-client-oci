@@ -19,6 +19,7 @@ RUN apt-get update \
       ppp=2.5.2-1+1 \
       pptp-linux=1.10.0-2 \
       iproute2=6.15.0-1 \
+      nftables=1.1.3-1 \
       ca-certificates=20250419+deb13u1 \
  && dpkg-query -W > /usr/local/share/mt3k-pptp-package-versions.txt \
  && rm -rf /var/lib/apt/lists/*

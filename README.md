@@ -32,6 +32,8 @@ GRE must be allowed on the path between this host and the PPTP server. Some ISPs
 | `PPTP_PASS_FILE` | no | | File with the password on one line. If the variable is set, this file wins over `PPTP_PASS`. |
 | `PPTP_ROUTES` | no | empty | CIDRs to route through the tunnel, separated by commas or spaces. Empty means no extra routes. |
 | `PPTP_DEFAULT_ROUTE` | no | `false` | `true` adds `defaultroute` and `replacedefaultroute`. |
+| `PPTP_GATEWAY` | no | `false` | `true` enables NAT gateway mode inside the container namespace (forwarding, masquerade on `ppp0`, fail-closed `nftables` rules). |
+| `PPTP_GATEWAY_SOURCES` | yes, when `PPTP_GATEWAY=true` | empty | Allowed LAN source CIDRs (comma- or space-separated) permitted to forward through the tunnel. Never defaults to allow-all; `/0` is rejected. |
 | `PPTP_MPPE` | no | `required` | `required` (`require-mppe-128`), `optional` (negotiate), or `off` (`nomppe`). |
 | `PPTP_MTU` | no | `1400` | MTU and MRU, from 576 to 1500. |
 | `PPTP_PEER_NAME` | no | `mt3k-pptp` | `remotename` / `linkname` in the pppd options. |
@@ -44,6 +46,35 @@ GRE must be allowed on the path between this host and the PPTP server. Some ISPs
 `pppd` exit codes that mean a bad password or a bad configuration (2, 3, 11, 19, and the immediately fatal 1, 4, and 9) do not retry. The process logs the code and repeats that message every 5 minutes until you stop the container. Link drops and negotiation failures retry with backoff from `PPTP_RETRY_MIN` up to `PPTP_RETRY_MAX`. `SIGTERM` stops `pppd` and exits 0.
 
 Secrets are written at start to `/run/mt3k-pptp/` with mode `0600`. `pppd` reads CHAP secrets from `/etc/ppp/chap-secrets`, so that path is a symlink into `/run`. Nothing secret is copied into the image.
+
+## Use as a gateway
+
+By default (`PPTP_GATEWAY=false`), the container keeps forwarding off and only routes the tunnel inside its own network namespace. Neither the Proxmox host nor other machines on your LAN can reach the remote networks through it.
+
+Set `PPTP_GATEWAY=true` and list the allowed LAN source subnets in `PPTP_GATEWAY_SOURCES` (required; empty or `/0` is rejected so the container never opens forwarding to everyone) to turn the container itself into a self-contained NAT gateway for the tunnel—with no rules or forwarding changes required on the Proxmox host:
+
+- Enables `net.ipv4.ip_forward=1` and disables ICMP redirects (`send_redirects=0`) inside the container namespace only.
+- Validates and loads an atomic `nftables` ruleset (`forward` policy `drop`, allowing only `PPTP_GATEWAY_SOURCES` to reach `PPTP_ROUTES`—or all destinations when `PPTP_DEFAULT_ROUTE=true`—over `ppp0`, with masquerade on `ppp0` and `established,related` return traffic).
+- Installs a fail-closed `output_guard` chain and unreachable fallback routes so traffic to the tunnel networks does not leak out `eth0` if `ppp0` drops.
+- Fails loudly and exits non-zero if `nft` fails or `/proc/sys/net` is not writable.
+
+To send traffic from the rest of your LAN through this container:
+
+1. Give the container a **static IP address** (or a **DHCP reservation** on your LAN router) so its address does not change.
+2. Add a **static route** on your LAN router (or on each individual host that needs access):
+
+   ```text
+   Destination: <remote network from PPTP_ROUTES>   ->   Next hop / Gateway: <container IP>
+   ```
+
+Example environment additions:
+
+```yaml
+      PPTP_GATEWAY: "true"
+      PPTP_GATEWAY_SOURCES: "192.0.2.0/24"
+```
+
+The same security warning applies in gateway mode: **PPTP with MPPE is broken cryptography.** Restrict `PPTP_GATEWAY_SOURCES` to the smallest trusted subnet that needs the tunnel and do not use PPTP where real confidentiality is required.
 
 ## Docker Compose
 
@@ -63,6 +94,8 @@ services:
       PPTP_PASS: change-me
       PPTP_ROUTES: "192.0.2.0/24 198.51.100.0/24"
       PPTP_DEFAULT_ROUTE: "false"
+      PPTP_GATEWAY: "false"
+      PPTP_GATEWAY_SOURCES: ""
       PPTP_MPPE: required
       PPTP_MTU: "1400"
     restart: unless-stopped
